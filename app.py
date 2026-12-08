@@ -174,6 +174,14 @@ def device_config_payload(dev: Device) -> dict:
     }
 
 
+BOT_COMMANDS = [
+    {"command": "durum", "description": "Cihaz ve röle durumunu göster"},
+    {"command": "hassasiyet", "description": "Hareket hassasiyetini ayarla (1-10)"},
+    {"command": "ayarlar", "description": "Hassasiyet ve röle ayarları"},
+    {"command": "davet", "description": "Aile üyesi davet linki oluştur"},
+]
+
+
 def build_motion_keyboard(dev: Device) -> dict:
     on_action = "latch" if dev.relay_mode == "latch" else "pulse"
     on_label = "🚨 Röleyi Aç" if dev.relay_mode == "latch" else f"🚨 Röle ({dev.relay_pulse_sec}sn)"
@@ -188,6 +196,9 @@ def build_motion_keyboard(dev: Device) -> dict:
             [
                 {"text": "⏸️ 30 dk Sustur", "callback_data": f"snz:{dev.device_id}:30"},
                 {"text": arm_label, "callback_data": f"arm:{dev.device_id}:{arm_val}"},
+            ],
+            [
+                {"text": f"🎚️ Hassasiyet ({dev.sensitivity}/10)", "callback_data": f"cfg:{dev.device_id}:sens"},
             ],
         ]
     }
@@ -225,7 +236,45 @@ def build_status_text_and_kb(dev: Device) -> tuple[str, dict]:
             [
                 {"text": "🏠 Sistemi Kapat" if dev.armed else "🛡️ Sistemi Kur",
                  "callback_data": f"arm:{dev.device_id}:{'0' if dev.armed else '1'}"},
+                {"text": "🎚️ Hassasiyet", "callback_data": f"cfg:{dev.device_id}:sens"},
                 {"text": "⚙️ Ayarlar", "callback_data": f"cfg:{dev.device_id}:open"},
+            ],
+        ]
+    }
+    return txt, kb
+
+
+def build_sensitivity_text_and_kb(dev: Device, synced_live: bool | None = None) -> tuple[str, dict]:
+    safe_name = html.escape(dev.name)
+    sync_line = ""
+    if synced_live is True:
+        sync_line = "\n⚡ <i>Yeni hassasiyet ESP32 cihazına anında iletildi.</i>"
+    elif synced_live is False:
+        sync_line = "\n⏳ <i>Kaydedildi — cihaz çevrimiçi olduğunda uygulanacak.</i>"
+
+    txt = (
+        f"🎚️ <b>Hareket Hassasiyeti — {safe_name}</b>\n"
+        f"• <b>Seviye:</b> <b>{dev.sensitivity}/10 ({sensitivity_label(dev.sensitivity)})</b>\n"
+        f"<i>1: En az hassas (sadece büyük hareketler) • 10: En hassas</i>"
+        f"{sync_line}"
+    )
+
+    def btn(n: int) -> dict:
+        lbl = f"✅ {n}" if dev.sensitivity == n else str(n)
+        return {"text": lbl, "callback_data": f"sens:{dev.device_id}:{n}"}
+
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": "Düşük (3)", "callback_data": f"sens:{dev.device_id}:3"},
+                {"text": "Orta (5)", "callback_data": f"sens:{dev.device_id}:5"},
+                {"text": "Yüksek (8)", "callback_data": f"sens:{dev.device_id}:8"},
+            ],
+            [btn(1), btn(2), btn(3), btn(4), btn(5)],
+            [btn(6), btn(7), btn(8), btn(9), btn(10)],
+            [
+                {"text": "⚙️ Tüm Ayarlar", "callback_data": f"cfg:{dev.device_id}:open"},
+                {"text": "◀️ Durum", "callback_data": f"cfg:{dev.device_id}:status"},
             ],
         ]
     }
@@ -327,6 +376,11 @@ async def watchdog_loop():
 async def lifespan(app: FastAPI):
     init_db()
     logger.info("DB hazir (sqlite=%s), Telegram=%s", db_mod.IS_SQLITE, telegram_api.telegram_client.is_configured)
+    if telegram_api.telegram_client.is_configured:
+        try:
+            await telegram_api.telegram_client.set_my_commands(BOT_COMMANDS)
+        except Exception as exc:
+            logger.warning("set_my_commands hatasi: %s", exc)
     task = asyncio.create_task(watchdog_loop())
     try:
         yield
@@ -406,7 +460,8 @@ async def admin_setup_webhook():
     ok, detail = await telegram_api.telegram_client.set_webhook(f"{base_url}/api/telegram/webhook", secret)
     if not ok:
         raise HTTPException(status_code=502, detail=detail)
-    return {"status": "ok", "webhook_url": f"{base_url}/api/telegram/webhook"}
+    cmd_ok, cmd_detail = await telegram_api.telegram_client.set_my_commands(BOT_COMMANDS)
+    return {"status": "ok", "webhook_url": f"{base_url}/api/telegram/webhook", "commands_updated": cmd_ok, "commands_detail": cmd_detail}
 
 
 # =====================================================================
@@ -761,10 +816,10 @@ async def handle_callback_query(cq: dict, db: Session):
     if kind == "sens":
         dev.sensitivity = max(1, min(10, int(val)))
         db.commit()
-        await ws_manager.send_json(did, device_config_payload(dev))
+        pushed = await ws_manager.send_json(did, device_config_payload(dev))
         await telegram_api.telegram_client.answer_callback_query(cq_id, f"Hassasiyet: {dev.sensitivity}/10")
         if message_id:
-            txt, kb = build_settings_text_and_kb(dev)
+            txt, kb = build_sensitivity_text_and_kb(dev, synced_live=pushed)
             await telegram_api.telegram_client.edit_message_text(chat_id, message_id, txt, reply_markup=kb)
         return
 
@@ -797,6 +852,8 @@ async def handle_callback_query(cq: dict, db: Session):
         if message_id:
             if val == "open":
                 txt, kb = build_settings_text_and_kb(dev)
+            elif val == "sens":
+                txt, kb = build_sensitivity_text_and_kb(dev)
             else:
                 txt, kb = build_status_text_and_kb(dev)
             await telegram_api.telegram_client.edit_message_text(chat_id, message_id, txt, reply_markup=kb)
@@ -843,6 +900,39 @@ async def telegram_webhook(
             if dev:
                 st_txt, st_kb = build_status_text_and_kb(dev)
                 await telegram_api.telegram_client.send_message(chat_id, st_txt, reply_markup=st_kb)
+    elif text.startswith("/hassasiyet"):
+        links = db.query(DeviceUser).filter(DeviceUser.chat_id == chat_id).all()
+        if not links:
+            await telegram_api.telegram_client.send_message(chat_id, "Henüz hesabınıza bağlı bir cihaz yok.")
+        else:
+            parts = text.split(maxsplit=1)
+            direct_val: int | None = None
+            if len(parts) > 1:
+                try:
+                    cand = int(parts[1].strip())
+                    if 1 <= cand <= 10:
+                        direct_val = cand
+                    else:
+                        await telegram_api.telegram_client.send_message(
+                            chat_id, "⚠️ Hassasiyet 1 ile 10 arasında olmalıdır (örn: <code>/hassasiyet 7</code>)."
+                        )
+                        return {"ok": True}
+                except ValueError:
+                    await telegram_api.telegram_client.send_message(
+                        chat_id, "⚠️ Geçerli bir sayı girin: <code>/hassasiyet 1..10</code>"
+                    )
+                    return {"ok": True}
+
+            for l in links:
+                dev = db.query(Device).filter(Device.device_id == l.device_id).first()
+                if dev:
+                    synced_live: bool | None = None
+                    if direct_val is not None:
+                        dev.sensitivity = direct_val
+                        db.commit()
+                        synced_live = await ws_manager.send_json(dev.device_id, device_config_payload(dev))
+                    s_txt, s_kb = build_sensitivity_text_and_kb(dev, synced_live=synced_live)
+                    await telegram_api.telegram_client.send_message(chat_id, s_txt, reply_markup=s_kb)
     elif text.startswith("/ayarlar"):
         links = db.query(DeviceUser).filter(DeviceUser.chat_id == chat_id).all()
         if not links:
@@ -881,7 +971,7 @@ async def telegram_webhook(
                 )
     else:
         await telegram_api.telegram_client.send_message(
-            chat_id, "Komutlar: /durum • /ayarlar • /davet"
+            chat_id, "Komutlar: /durum • /hassasiyet • /ayarlar • /davet"
         )
 
     return {"ok": True}

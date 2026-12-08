@@ -110,5 +110,15 @@ class TelegramClient:
         except Exception as exc:
             return False, str(exc)
 
+    async def set_my_commands(self, commands: list[dict]) -> tuple[bool, str]:
+        if not self.is_configured:
+            return False, "TELEGRAM_BOT_TOKEN eksik"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.post(self._url("setMyCommands"), json={"commands": commands})
+                return (r.status_code == 200 and bool(r.json().get("ok"))), r.text
+        except Exception as exc:
+            return False, str(exc)
+
 
 telegram_client = TelegramClient()
